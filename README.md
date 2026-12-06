@@ -27,6 +27,7 @@ The tool supports various backlight drivers including:
 - `-d, --device NAME`   Specify backlight device (e.g., intel_backlight, amdgpu_bl0)
 - `-l, --list`          List available backlight devices and exit
 - `-g, --get`           Get current brightness via D-Bus (falls back to sysfs) and exit
+- `-s, --smooth PCT`    Fade in steps of PCT% of maximum brightness
 - `-h, --help`          Show help message
 
 ### Examples
@@ -40,6 +41,9 @@ The tool supports various backlight drivers including:
 
 # Use a specific device
 ./brightness-control -d amdgpu_bl0 75%
+
+# Fade to the target in steps of 5% of maximum brightness
+./brightness-control --smooth 5% 75%
 
 # List available devices
 ./brightness-control -l
