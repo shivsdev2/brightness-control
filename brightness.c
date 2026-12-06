@@ -206,7 +206,7 @@ int get_brightness_dbus(sd_bus *bus, const char *device_name, unsigned int *curr
         "GetBrightness",
         &error,
         &reply,
-        "s",
+        "ss",
         "backlight",
         device_name
     );
@@ -228,6 +228,92 @@ int get_brightness_dbus(sd_bus *bus, const char *device_name, unsigned int *curr
     return 0;
 }
 
+int set_brightness_dbus(sd_bus *bus, const char *device_name, unsigned int brightness) {
+    sd_bus_error error = SD_BUS_ERROR_NULL;
+    int r = sd_bus_call_method(
+        bus,
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1/session/auto",
+        "org.freedesktop.login1.Session",
+        "SetBrightness",
+        &error,
+        NULL,
+        "ssu",
+        "backlight",
+        device_name,
+        (uint32_t)brightness
+    );
+
+    if (r < 0) {
+        fprintf(stderr, "Failed to issue method call: %s\n", error.message);
+    }
+
+    sd_bus_error_free(&error);
+    return r < 0 ? -1 : 0;
+}
+
+int transition_brightness(sd_bus *bus, const char *device_name,
+                          unsigned int max_brightness, unsigned int target_brightness,
+                          int smooth_percent) {
+    unsigned int current_brightness;
+    uint64_t step = ((uint64_t)max_brightness * smooth_percent + 99) / 100;
+
+    if (step == 0) {
+        step = 1;
+    }
+
+    if (get_brightness_dbus(bus, device_name, &current_brightness) != 0 &&
+        read_current_brightness_sysfs(device_name, &current_brightness) != 0) {
+        fprintf(stderr, "Failed to read current brightness from %s\n", device_name);
+        return -1;
+    }
+
+    while (current_brightness != target_brightness) {
+        unsigned int next_brightness;
+        unsigned int distance;
+
+        if (target_brightness > current_brightness) {
+            distance = target_brightness - current_brightness;
+            next_brightness = distance > step
+                ? current_brightness + (unsigned int)step
+                : target_brightness;
+        } else {
+            distance = current_brightness - target_brightness;
+            next_brightness = distance > step
+                ? current_brightness - (unsigned int)step
+                : target_brightness;
+        }
+
+        if (set_brightness_dbus(bus, device_name, next_brightness) != 0) {
+            return -1;
+        }
+
+        current_brightness = next_brightness;
+        if (current_brightness != target_brightness) {
+            usleep(50000);
+        }
+    }
+
+    return 0;
+}
+
+int parse_smooth_percent(const char *value, int *percent) {
+    char *end;
+    long parsed;
+
+    if (value == NULL || value[0] == '\0') {
+        return -1;
+    }
+
+    parsed = strtol(value, &end, 10);
+    if (end == value || *end != '%' || end[1] != '\0' || parsed < 1 || parsed > 100) {
+        return -1;
+    }
+
+    *percent = (int)parsed;
+    return 0;
+}
+
 /* Print usage information */
 void print_usage(const char *program_name) {
     printf("Usage: %s [OPTIONS] BRIGHTNESS\n", program_name);
@@ -236,6 +322,7 @@ void print_usage(const char *program_name) {
     printf("  -d, --device NAME   Specify backlight device (e.g., intel_backlight, amdgpu_bl0)\n");
     printf("  -l, --list          List available backlight devices and exit\n");
     printf("  -g, --get           Get current brightness and exit\n");
+    printf("  -s, --smooth PCT    Fade in steps of PCT%% of maximum brightness\n");
     printf("  -h, --help          Show this help message\n");
     printf("\nBRIGHTNESS can be a percentage (e.g., 50%%) or absolute value.\n");
 }
@@ -247,9 +334,9 @@ int main(int argc, char *argv[]){
     int device_count;
     int selected_device = -1;
     unsigned int max_brightness;
-    sd_bus_error error = SD_BUS_ERROR_NULL;
     char *specified_device = NULL;
     int list_mode = 0;
+    int smooth_percent = 0;
     int opt;
     
     int get_mode = 0;
@@ -258,11 +345,12 @@ int main(int argc, char *argv[]){
         {"device", required_argument, 0, 'd'},
         {"list", no_argument, 0, 'l'},
         {"get", no_argument, 0, 'g'},
+        {"smooth", required_argument, 0, 's'},
         {"help", no_argument, 0, 'h'},
         {0, 0, 0, 0}
     };
     
-    while ((opt = getopt_long(argc, argv, "d:lgh", long_options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "d:lgs:h", long_options, NULL)) != -1) {
         switch (opt) {
             case 'd':
                 specified_device = optarg;
@@ -272,6 +360,12 @@ int main(int argc, char *argv[]){
                 break;
             case 'g':
                 get_mode = 1;
+                break;
+            case 's':
+                if (parse_smooth_percent(optarg, &smooth_percent) != 0) {
+                    fprintf(stderr, "Error: Smooth step must be a percentage between 1%% and 100%%\n");
+                    return 1;
+                }
                 break;
             case 'h':
                 print_usage(argv[0]);
@@ -430,31 +524,20 @@ int main(int argc, char *argv[]){
     * https://www.freedesktop.org/software/systemd/man/latest/sd_bus_call_method.html#
     */
 
-    r = sd_bus_call_method(
-        bus,
-        "org.freedesktop.login1",
-        "/org/freedesktop/login1/session/auto",
-        "org.freedesktop.login1.Session",   
-        "SetBrightness",                     
-        &error,                            
-        NULL,                               
-        "ssu",                                                     
-        "backlight", 
-        devices[selected_device].name, 
-        (uint32_t)user_brightness
+    if (smooth_percent > 0) {
+        r = transition_brightness(bus, devices[selected_device].name,
+                                  max_brightness, (unsigned int)user_brightness,
+                                  smooth_percent);
+    } else {
+        r = set_brightness_dbus(bus, devices[selected_device].name,
+                                (unsigned int)user_brightness);
+    }
 
-
-    );
-
-    if (r < 0) {
-        fprintf(stderr, "Failed to issue method call: %s\n", error.message);
-        sd_bus_error_free(&error);
+    if (r != 0) {
         sd_bus_unref(bus);
         return 1;
     }
 
-
-    sd_bus_error_free(&error);
     sd_bus_unref(bus);
     return 0;
 
